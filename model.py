@@ -10,6 +10,8 @@ import queue          # Cola FIFO para pasar bloques de audio entre hilos
 import json           # Parseo de la respuesta JSON que devuelve Vosk
 import unicodedata    # Normalización Unicode para eliminar tildes y acentos
 import sys            # Acceso a sys.exit() para salir limpiamente
+import base64         # Codifica texto para pasarlo seguro a PowerShell
+import subprocess     # Ejecuta el sintetizador de voz nativo de Windows
 
 # ── Bibliotecas de terceros ──────────────────────────────────────────────────
 import sounddevice as sd          # Captura de audio desde el micrófono
@@ -69,8 +71,52 @@ def hablar(texto: str) -> None:
         texto (str): Mensaje que el sistema debe pronunciar al usuario.
     """
     print(f"🔊 IA: {texto}")  # También imprime en consola para depuración
-    engine.say(texto)
-    engine.runAndWait()  # Bloquea hasta que el audio termina de reproducirse
+
+    try:
+        hablar_con_windows(texto)
+    except Exception as error_windows:
+        print(
+            f"⚠️  Voz nativa de Windows no disponible: {error_windows}. "
+            "Intentando con pyttsx3...",
+            file=sys.stderr,
+        )
+        try:
+            engine.say(texto)
+            engine.runAndWait()  # Bloquea hasta que el audio termina de reproducirse
+        except Exception as error_pyttsx3:
+            print(
+                f"❌ No se pudo reproducir la voz: {error_pyttsx3}",
+                file=sys.stderr,
+            )
+
+
+def hablar_con_windows(texto: str) -> None:
+    """
+    Pronuncia el texto usando System.Speech, el sintetizador nativo de Windows.
+    Selecciona una voz en español si está instalada.
+    """
+    texto_b64 = base64.b64encode(texto.encode("utf-8")).decode("ascii")
+    comando = (
+        f"$texto = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{texto_b64}')); "
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$v = $s.GetInstalledVoices() | "
+        "Where-Object { $_.VoiceInfo.Culture.Name -like 'es-*' } | "
+        "Select-Object -First 1; "
+        "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+        "$s.Volume = 100; "
+        "$s.Rate = -1; "
+        "$s.Speak($texto); "
+        "$s.Dispose();"
+    )
+    resultado = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", comando],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if resultado.returncode != 0:
+        raise RuntimeError(resultado.stderr.strip() or "System.Speech falló")
 
 
 # =============================================================================

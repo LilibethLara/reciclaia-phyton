@@ -2,7 +2,7 @@
 #  ReciclaIA - Sistema Inteligente de Clasificación de Residuos por Voz
 #  Proyecto: Grupo 5 - Universidad Santiago de Cali
 #  Orientado al cumplimiento del ODS 12 / Resolución 2184 de 2019 (Colombia)
-#  Tecnologías: Python · Vosk (ASR offline) · pyttsx3 + winsound (TTS offline)
+#  Tecnologías: Python · Vosk (ASR offline) · System.Speech + pyttsx3 (TTS offline)
 #  FUNCIONA 100% SIN INTERNET
 # =============================================================================
 
@@ -12,9 +12,8 @@ import json           # Parseo del resultado JSON que devuelve Vosk
 import unicodedata    # Normalización Unicode: elimina tildes y acentos
 import sys            # Acceso a sys.stderr para imprimir advertencias
 import time           # Pausas entre operaciones de audio
-import os             # Manejo de archivos temporales del sistema
-import tempfile       # Creación de archivos temporales WAV para la voz
-import winsound       # Reproducción de audio WAV en Windows (canal independiente)
+import base64         # Codifica texto para pasarlo seguro a PowerShell
+import subprocess     # Ejecuta el sintetizador de voz nativo de Windows
 
 # ── Bibliotecas de terceros ───────────────────────────────────────────────────
 import sounddevice as sd                  # Captura de audio PCM desde el micrófono
@@ -55,46 +54,41 @@ for voz in engine.getProperty("voices"):
 # =============================================================================
 #  SECCIÓN 2: FUNCIÓN DE SÍNTESIS DE VOZ (TTS)
 #
-#  SOLUCIÓN AL CONFLICTO DE AUDIO EN WINDOWS:
-#  pyttsx3 y sounddevice compiten por el mismo driver de audio cuando están
-#  activos simultáneamente. La solución es:
-#    1. pyttsx3 GUARDA la voz en un archivo WAV temporal (no la reproduce)
-#    2. winsound reproduce el WAV usando un canal de audio completamente
-#       independiente de sounddevice, eliminando el conflicto.
+#  Usa primero el sintetizador nativo de Windows. Si no está disponible,
+#  usa pyttsx3 como respaldo. La función es bloqueante: espera a que termine
+#  la voz antes de volver a escuchar por el micrófono.
 # =============================================================================
 
 def hablar(texto: str) -> None:
     """
-    Convierte texto a voz y lo reproduce en Windows sin conflicto de audio.
+    Convierte texto a voz y lo reproduce en Windows.
 
     Proceso:
-        1. pyttsx3 sintetiza el texto y lo guarda como archivo WAV temporal.
-        2. winsound reproduce el WAV (canal independiente de sounddevice).
-        3. Elimina el archivo temporal.
-        4. Vacía la cola de audio acumulado durante la reproducción.
+        1. System.Speech pronuncia el mensaje con una voz de Windows.
+        2. Si falla, pyttsx3 intenta reproducirlo como respaldo.
+        3. Vacía la cola de audio acumulado durante la reproducción.
 
     Args:
         texto (str): Mensaje que la IA debe pronunciar al usuario.
     """
     print(f"\n🔊 IA: {texto}\n")
 
-    # Crea un archivo WAV temporal en la carpeta temporal del sistema
-    archivo_temp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    nombre_wav = archivo_temp.name
-    archivo_temp.close()  # Cierra el descriptor antes de que pyttsx3 escriba en él
-
-    # pyttsx3 sintetiza el texto y lo GUARDA en el archivo (no reproduce nada)
-    engine.save_to_file(texto, nombre_wav)
-    engine.runAndWait()  # Espera a que termine la síntesis y escritura del archivo
-
-    # winsound reproduce el WAV usando DirectSound, independiente de sounddevice
-    winsound.PlaySound(nombre_wav, winsound.SND_FILENAME)
-
-    # Elimina el archivo WAV temporal para no acumular archivos en disco
     try:
-        os.remove(nombre_wav)
-    except Exception:
-        pass  # Si no se puede borrar, no es crítico
+        hablar_con_windows(texto)
+    except Exception as error_windows:
+        print(
+            f"⚠️  Voz nativa de Windows no disponible: {error_windows}. "
+            "Intentando con pyttsx3...",
+            file=sys.stderr,
+        )
+        try:
+            engine.say(texto)
+            engine.runAndWait()
+        except Exception as error_pyttsx3:
+            print(
+                f"❌ No se pudo reproducir la voz: {error_pyttsx3}",
+                file=sys.stderr,
+            )
 
     # Pequeña pausa para que el micrófono no capture el eco de la respuesta
     time.sleep(0.4)
@@ -106,6 +100,35 @@ def hablar(texto: str) -> None:
             q.get_nowait()
         except queue.Empty:
             break
+
+
+def hablar_con_windows(texto: str) -> None:
+    """
+    Pronuncia el texto usando System.Speech, el sintetizador nativo de Windows.
+    Selecciona una voz en español si está instalada.
+    """
+    texto_b64 = base64.b64encode(texto.encode("utf-8")).decode("ascii")
+    comando = (
+        f"$texto = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{texto_b64}')); "
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$v = $s.GetInstalledVoices() | "
+        "Where-Object { $_.VoiceInfo.Culture.Name -like 'es-*' } | "
+        "Select-Object -First 1; "
+        "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+        "$s.Volume = 100; "
+        "$s.Rate = -1; "
+        "$s.Speak($texto); "
+        "$s.Dispose();"
+    )
+    resultado = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", comando],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if resultado.returncode != 0:
+        raise RuntimeError(resultado.stderr.strip() or "System.Speech falló")
 
 
 # =============================================================================
@@ -390,11 +413,11 @@ def callback_audio(indata, frames, time_info, status) -> None:
 #  SECCIÓN 9: BUCLE PRINCIPAL DE ESCUCHA
 #
 #  ESTRATEGIA PARA EVITAR CONFLICTO DE AUDIO EN WINDOWS:
-#  El micrófono (sounddevice) y la voz (winsound) nunca están activos
+#  El micrófono (sounddevice) y la voz sintetizada nunca están activos
 #  al mismo tiempo. El flujo es:
 #    1. Abre el micrófono → escucha hasta detectar fin de frase
 #    2. CIERRA el micrófono
-#    3. Reproduce la respuesta con winsound
+#    3. Reproduce la respuesta en voz alta
 #    4. Vuelve al paso 1
 # =============================================================================
 
@@ -445,7 +468,7 @@ def escuchar() -> None:
                     texto_reconocido = resultado.get("text", "").strip()
 
         # ── FASE 2: Micrófono CERRADO — procesa y responde ───────────────────
-        # Aquí el driver de audio está libre para que winsound lo use.
+        # Aquí el driver de audio está libre para reproducir la voz.
 
         # Ignora resultados vacíos (silencio puro o ruido ambiental)
         if not texto_reconocido:
